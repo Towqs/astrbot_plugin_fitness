@@ -41,7 +41,8 @@ class ScheduledReminder:
                  weekly_report_time: str = "20:00",
                  morning_briefing_enabled: bool = True,
                  morning_briefing_time: str = "08:00",
-                 pre_workout_reminder_enabled: bool = True):
+                 pre_workout_reminder_enabled: bool = True,
+                 group_enabled_checker=None):
         self.context = context
         self.lite_provider_id = lite_provider_id
         self.saturday_feedback_time = saturday_feedback_time
@@ -49,6 +50,7 @@ class ScheduledReminder:
         self.morning_briefing_enabled = morning_briefing_enabled
         self.morning_briefing_time = morning_briefing_time
         self.pre_workout_reminder_enabled = pre_workout_reminder_enabled
+        self.group_enabled_checker = group_enabled_checker or (lambda group_id: True)
         self._scheduler = None
         self._reminded_today: set = set()
         self._briefed_today: set = set()  # 晨间推送去重
@@ -146,6 +148,13 @@ class ScheduledReminder:
 
     # ==================== 内部方法 ====================
 
+    def _is_group_enabled(self, group_id: str) -> bool:
+        try:
+            return bool(self.group_enabled_checker(group_id))
+        except Exception as e:
+            logger.debug(f"群启用状态检查失败 {group_id}: {e}")
+            return False
+
     def _rebuild_jobs(self):
         """从数据库读取所有提醒时间，按时间点分组注册 cron job"""
         # 先移除所有旧的提醒 job
@@ -157,6 +166,8 @@ class ScheduledReminder:
         profiles = db.get_all_active_profiles()
         time_groups = set()
         for p in profiles:
+            if not self._is_group_enabled(p.get("group_id", "")):
+                continue
             rt = p.get("reminder_time", "")
             if rt and ":" in rt:
                 time_groups.add(rt)
@@ -205,6 +216,8 @@ class ScheduledReminder:
             for p in profiles:
                 user_id = p["user_id"]
                 group_id = p["group_id"]
+                if not self._is_group_enabled(group_id):
+                    continue
                 reminder_key = f"{user_id}:{group_id}"
 
                 if reminder_key in self._reminded_today:
@@ -308,6 +321,9 @@ class ScheduledReminder:
         return None
 
     async def _send_group_message(self, group_id: str, user_id: str, text: str):
+        if not self._is_group_enabled(group_id):
+            logger.debug(f"群 {group_id} 未启用健身插件，跳过提醒发送")
+            return False
         parts = group_id.split(":")
         qq_group_id = parts[-1] if len(parts) >= 3 else group_id
 
@@ -338,6 +354,8 @@ class ScheduledReminder:
         for p in profiles:
             user_id = p["user_id"]
             group_id = p["group_id"]
+            if not self._is_group_enabled(group_id):
+                continue
             try:
                 cycle = db.get_active_cycle(user_id, group_id)
                 if not cycle or cycle.id in seen_cycles:
@@ -363,6 +381,8 @@ class ScheduledReminder:
         groups = {}
         for p in profiles:
             gid = p["group_id"]
+            if not self._is_group_enabled(gid):
+                continue
             groups.setdefault(gid, []).append(p)
 
         for group_id, members in groups.items():
@@ -381,7 +401,10 @@ class ScheduledReminder:
         """周日群周报：生成并发送群健身数据总结"""
         # 获取所有有活跃用户的群
         profiles = db.get_all_active_profiles()
-        groups = set(p["group_id"] for p in profiles)
+        groups = {
+            p["group_id"] for p in profiles
+            if self._is_group_enabled(p.get("group_id", ""))
+        }
 
         for group_id in groups:
             try:
@@ -425,6 +448,8 @@ class ScheduledReminder:
         for p in profiles:
             user_id = p["user_id"]
             group_id = p["group_id"]
+            if not self._is_group_enabled(group_id):
+                continue
             try:
                 if self._periodization_engine.check_deload_needed(user_id, group_id):
                     nickname = p.get("nickname", user_id)
@@ -440,6 +465,9 @@ class ScheduledReminder:
 
     async def _send_group_text(self, group_id: str, text: str):
         """发送纯文本群消息（不@任何人）"""
+        if not self._is_group_enabled(group_id):
+            logger.debug(f"群 {group_id} 未启用健身插件，跳过群文本发送")
+            return False
         parts = group_id.split(":")
         qq_group_id = parts[-1] if len(parts) >= 3 else group_id
 
@@ -465,6 +493,8 @@ class ScheduledReminder:
         for p in profiles:
             user_id = p["user_id"]
             group_id = p["group_id"]
+            if not self._is_group_enabled(group_id):
+                continue
             key = f"{user_id}:{group_id}"
 
             if key in self._briefed_today:
@@ -549,6 +579,8 @@ class ScheduledReminder:
         profiles = db.get_all_active_profiles()
         time_groups = set()
         for p in profiles:
+            if not self._is_group_enabled(p.get("group_id", "")):
+                continue
             wt = p.get("preferred_workout_time", "")
             if wt and ":" in wt:
                 # 计算 -30 分钟
@@ -595,6 +627,8 @@ class ScheduledReminder:
 
             user_id = p["user_id"]
             group_id = p["group_id"]
+            if not self._is_group_enabled(group_id):
+                continue
             key = f"{user_id}:{group_id}"
 
             if key in self._pre_reminded_today:

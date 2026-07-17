@@ -12,6 +12,7 @@ import random
 import re
 import time
 from datetime import date, timedelta
+from functools import wraps
 
 from astrbot.api.event import filter, AstrMessageEvent
 from astrbot.api.event.filter import EventMessageType
@@ -60,11 +61,32 @@ ONBOARDING_TIMEOUT_SECONDS = 30 * 60  # 30 分钟
 DIET_LOG_TIMEOUT_SECONDS = 10 * 60  # 10 分钟
 
 
+def group_command_guard(func):
+    """群聊入口统一守卫：未启用群或非白名单群静默忽略。"""
+    @wraps(func)
+    async def wrapper(self, event: AstrMessageEvent, *args, **kwargs):
+        if self._should_ignore_group_event(event):
+            return
+        async for result in func(self, event, *args, **kwargs):
+            yield result
+    return wrapper
+
+
+def group_tool_guard(func):
+    """LLM 工具入口统一守卫，防止非生效群写入健身数据。"""
+    @wraps(func)
+    async def wrapper(self, event: AstrMessageEvent, *args, **kwargs):
+        if self._should_ignore_group_event(event):
+            return "健身插件未在本群启用。"
+        return await func(self, event, *args, **kwargs)
+    return wrapper
+
+
 @register(
     "astrbot_plugin_fitness",
     "FitnessCoach",
     "智能健身教练 v2.0 - 档案/计划/打卡/画像/周期化/成就/饮食/周报/主动回复/私聊建档",
-    "2.0.11",
+    "2.0.12",
     "https://github.com/Towqs/astrbot_plugin_fitness",
 )
 class FitnessCoachPlugin(Star):
@@ -75,6 +97,7 @@ class FitnessCoachPlugin(Star):
         db.init_db()
 
         # 读取配置
+        self.group_chat_enabled = config.get("group_chat_enabled", True)
         self._enabled_groups = _parse_enabled_groups(config.get("enabled_groups", ""))
         self.title_sync_enabled = config.get("title_sync_enabled", True)
         self.random_event_enabled = config.get("random_event_enabled", True)
@@ -113,6 +136,7 @@ class FitnessCoachPlugin(Star):
                 morning_briefing_enabled=morning_enabled,
                 morning_briefing_time=morning_time,
                 pre_workout_reminder_enabled=pre_workout_enabled,
+                group_enabled_checker=self._is_group_id_enabled,
             )
             self.reminder.start()
 
@@ -131,14 +155,44 @@ class FitnessCoachPlugin(Star):
 
         chat_label = self.chat_provider_id or "默认"
         lite_label = self.lite_provider_id or "未配置"
-        logger.info(f"智能健身教练插件已加载 | 群白名单: {self._enabled_groups or '全部'} | 主模型: {chat_label} | 轻量模型: {lite_label}")
+        group_status = "开启" if self.group_chat_enabled else "关闭"
+        logger.info(f"智能健身教练插件已加载 | 群聊功能: {group_status} | 群白名单: {self._enabled_groups or '全部'} | 主模型: {chat_label} | 轻量模型: {lite_label}")
 
     def _is_group_enabled(self, event: AstrMessageEvent) -> bool:
         """检查当前群是否在白名单中"""
+        group_id = self._event_group_id(event)
+        if not group_id:
+            return True
+        return self._is_group_id_enabled(group_id)
+
+    def _is_group_id_enabled(self, group_id: str) -> bool:
+        """检查纯群号或 group_origin 是否允许使用本插件。"""
+        group_id = str(group_id or "")
+        if not group_id:
+            return True
+        if not self.group_chat_enabled:
+            return False
         if not self._enabled_groups:
             return True
-        qq_group_id = _extract_qq_group_id(str(event.unified_msg_origin))
+        qq_group_id = _extract_qq_group_id(group_id)
         return qq_group_id in self._enabled_groups
+
+    def _event_group_id(self, event: AstrMessageEvent) -> str:
+        """尽量提取纯 QQ 群号；私聊或无群号时返回空字符串。"""
+        try:
+            group_id = str(event.get_group_id() or "")
+            if group_id:
+                return group_id
+        except Exception:
+            pass
+        origin = str(getattr(event, "unified_msg_origin", "") or "")
+        if "GroupMessage" in origin:
+            return _extract_qq_group_id(origin)
+        return ""
+
+    def _should_ignore_group_event(self, event: AstrMessageEvent) -> bool:
+        """群聊总开关/白名单不通过时静默忽略；私聊不受影响。"""
+        return bool(self._event_group_id(event)) and not self._is_group_enabled(event)
 
     def _cleanup_expired_sessions(self) -> None:
         """移除超过 TTL 的建档会话"""
@@ -484,6 +538,7 @@ class FitnessCoachPlugin(Star):
     # ==================== LLM Tools (装饰器模式) ====================
 
     @filter.llm_tool(name="create_profile")
+    @group_tool_guard
     async def tool_create_profile(
         self, event: AstrMessageEvent,
         nickname: str,
@@ -570,6 +625,7 @@ class FitnessCoachPlugin(Star):
             return f"档案已保存。状态: {status}{title_msg}"
 
     @filter.llm_tool(name="get_profile")
+    @group_tool_guard
     async def tool_get_profile(self, event: AstrMessageEvent):
         '''查询当前用户的健身档案信息，包括基本信息、RPG等级、闯关进度等。'''
         user_id = event.get_sender_id()
@@ -602,6 +658,7 @@ class FitnessCoachPlugin(Star):
         return result
 
     @filter.llm_tool(name="update_status")
+    @group_tool_guard
     async def tool_update_status(
         self, event: AstrMessageEvent,
         current_status: str = "", status_note: str = "",
@@ -708,6 +765,7 @@ class FitnessCoachPlugin(Star):
         return msg
 
     @filter.llm_tool(name="record_checkin")
+    @group_tool_guard
     async def tool_record_checkin(
         self, event: AstrMessageEvent,
         workout_type: str, workout_detail: str,
@@ -910,6 +968,7 @@ class FitnessCoachPlugin(Star):
         return result
 
     @filter.llm_tool(name="makeup_checkin")
+    @group_tool_guard
     async def tool_makeup_checkin(
         self, event: AstrMessageEvent,
         workout_type: str, workout_detail: str,
@@ -1056,6 +1115,7 @@ class FitnessCoachPlugin(Star):
     # ==================== v2.0 新增 LLM Tools ====================
 
     @filter.llm_tool(name="record_diet")
+    @group_tool_guard
     async def tool_record_diet(
         self, event: AstrMessageEvent,
         description: str, meal_type: str,
@@ -1105,6 +1165,7 @@ class FitnessCoachPlugin(Star):
         return result
 
     @filter.llm_tool(name="get_diet_summary")
+    @group_tool_guard
     async def tool_get_diet_summary(self, event: AstrMessageEvent, log_date: str = ""):
         '''查询用户某日的饮食汇总，默认今天。
 
@@ -1117,6 +1178,7 @@ class FitnessCoachPlugin(Star):
         return json.dumps(summary, ensure_ascii=False)
 
     @filter.llm_tool(name="generate_training_cycle")
+    @group_tool_guard
     async def tool_generate_training_cycle(
         self, event: AstrMessageEvent, weeks: int = 4,
     ):
@@ -1137,6 +1199,7 @@ class FitnessCoachPlugin(Star):
         return result
 
     @filter.llm_tool(name="get_cycle_overview")
+    @group_tool_guard
     async def tool_get_cycle_overview(self, event: AstrMessageEvent):
         '''查看用户当前训练周期概览：阶段、本周重点、剩余周数。'''
         user_id = event.get_sender_id()
@@ -1147,6 +1210,7 @@ class FitnessCoachPlugin(Star):
         return json.dumps(overview, ensure_ascii=False)
 
     @filter.llm_tool(name="get_progress_report")
+    @group_tool_guard
     async def tool_get_progress_report(self, event: AstrMessageEvent):
         '''生成用户的进步报告，对比近期和之前的训练数据。'''
         user_id = event.get_sender_id()
@@ -1155,6 +1219,7 @@ class FitnessCoachPlugin(Star):
         return report
 
     @filter.llm_tool(name="get_achievements")
+    @group_tool_guard
     async def tool_get_achievements(self, event: AstrMessageEvent):
         '''查询用户已解锁的成就列表。'''
         user_id = event.get_sender_id()
@@ -1165,6 +1230,7 @@ class FitnessCoachPlugin(Star):
         return json.dumps(unlocked, ensure_ascii=False)
 
     @filter.llm_tool(name="get_today_plan")
+    @group_tool_guard
     async def tool_get_today_plan(self, event: AstrMessageEvent):
         '''查询用户今天的训练计划。'''
         user_id = event.get_sender_id()
@@ -1182,6 +1248,7 @@ class FitnessCoachPlugin(Star):
         return result
 
     @filter.llm_tool(name="save_training_plan")
+    @group_tool_guard
     async def tool_save_training_plan(
         self, event: AstrMessageEvent,
         workout_type: str, workout_detail: str,
@@ -1214,6 +1281,7 @@ class FitnessCoachPlugin(Star):
         return f"训练计划已保存: {plan.plan_date} - {day_type}"
 
     @filter.llm_tool(name="get_checkin_stats")
+    @group_tool_guard
     async def tool_get_checkin_stats(self, event: AstrMessageEvent, days: int = 30):
         '''查询用户最近的打卡统计数据，包括连续天数、历史记录等。
 
@@ -1238,6 +1306,7 @@ class FitnessCoachPlugin(Star):
         return result
 
     @filter.llm_tool(name="set_qq_title")
+    @group_tool_guard
     async def tool_set_qq_title(self, event: AstrMessageEvent, title: str):
         '''手动设置用户的QQ群专属头衔，通常升级时自动设置，此工具用于手动修正。
 
@@ -1253,6 +1322,7 @@ class FitnessCoachPlugin(Star):
     # ==================== 智能操作工具（LLM 口语化调用） ====================
 
     @filter.llm_tool(name="get_weekly_plans")
+    @group_tool_guard
     async def tool_get_weekly_plans(self, event: AstrMessageEvent, days: int = 7):
         '''查询用户未来几天的训练计划安排，用于查看、调整或重新安排计划。
 
@@ -1271,6 +1341,7 @@ class FitnessCoachPlugin(Star):
         return json.dumps({"plans": items, "total": len(items)}, ensure_ascii=False)
 
     @filter.llm_tool(name="delete_training_plans")
+    @group_tool_guard
     async def tool_delete_training_plans(self, event: AstrMessageEvent, start_date: str, end_date: str):
         '''删除指定日期范围内的训练计划，用于用户想重新安排计划时先清除旧计划。
 
@@ -1284,6 +1355,7 @@ class FitnessCoachPlugin(Star):
         return f"已删除 {start_date} 至 {end_date} 的 {deleted} 条训练计划。"
 
     @filter.llm_tool(name="reset_quest")
+    @group_tool_guard
     async def tool_reset_quest(self, event: AstrMessageEvent, quest_days: int = 0):
         '''重置用户的闯关任务进度，可选择新的闯关天数。用于用户想换闯关任务或重新开始。
 
@@ -1306,6 +1378,7 @@ class FitnessCoachPlugin(Star):
         }, ensure_ascii=False)
 
     @filter.llm_tool(name="get_full_analysis")
+    @group_tool_guard
     async def tool_get_full_analysis(self, event: AstrMessageEvent):
         '''获取用户的完整综合分析数据，包括档案、画像、打卡统计、训练周期概览。用于用户问"帮我分析一下"或需要全面了解用户状态时。'''
         user_id = event.get_sender_id()
@@ -1362,6 +1435,7 @@ class FitnessCoachPlugin(Star):
         return json.dumps(result, ensure_ascii=False)
 
     @filter.llm_tool(name="delete_profile")
+    @group_tool_guard
     async def tool_delete_profile(self, event: AstrMessageEvent):
         '''删除用户的所有数据（档案、打卡、计划、成就等），用于用户想重新建档或彻底清除数据。操作不可逆，调用前请确认用户意图。'''
         user_id = event.get_sender_id()
@@ -1457,6 +1531,7 @@ class FitnessCoachPlugin(Star):
         await event.send(event.plain_result(self._usage_text()))
 
     @filter.command("健身帮助")
+    @group_command_guard
     async def cmd_fitness_help(self, event: AstrMessageEvent):
         """查看智能健身教练插件用法"""
         yield event.plain_result(self._usage_text())
@@ -1835,6 +1910,7 @@ class FitnessCoachPlugin(Star):
     # ==================== 手动指令 (备用) ====================
 
     @filter.command("健身注册")
+    @group_command_guard
     async def cmd_register(self, event: AstrMessageEvent):
         """手动触发建档 — 通过私聊采集隐私数据"""
         user_id = event.get_sender_id()
@@ -1889,6 +1965,7 @@ class FitnessCoachPlugin(Star):
             )
 
     @filter.command("打卡")
+    @group_command_guard
     async def cmd_checkin(self, event: AstrMessageEvent):
         """手动打卡指令"""
         user_id = event.get_sender_id()
@@ -1904,6 +1981,7 @@ class FitnessCoachPlugin(Star):
         )
 
     @filter.command("我的档案")
+    @group_command_guard
     async def cmd_my_profile(self, event: AstrMessageEvent):
         """查看个人档案"""
         user_id = event.get_sender_id()
@@ -1950,6 +2028,7 @@ class FitnessCoachPlugin(Star):
         yield event.plain_result(text)
 
     @filter.command("今日计划")
+    @group_command_guard
     async def cmd_today_plan(self, event: AstrMessageEvent):
         """查看今日训练计划"""
         user_id = event.get_sender_id()
@@ -1966,6 +2045,7 @@ class FitnessCoachPlugin(Star):
                 yield event.chain_result([card])
 
     @filter.command("我的计划")
+    @group_command_guard
     async def cmd_my_plan(self, event: AstrMessageEvent):
         """查看训练方向、综合分析和近期计划"""
         user_id = event.get_sender_id()
@@ -2011,6 +2091,7 @@ class FitnessCoachPlugin(Star):
     # ==================== v2.0 手动指令 ====================
 
     @filter.command("我的成就")
+    @group_command_guard
     async def cmd_achievements(self, event: AstrMessageEvent):
         """查看已解锁成就"""
         user_id = event.get_sender_id()
@@ -2034,6 +2115,7 @@ class FitnessCoachPlugin(Star):
         yield event.plain_result(text)
 
     @filter.command("饮食记录")
+    @group_command_guard
     async def cmd_diet_record(self, event: AstrMessageEvent):
         """查看今日饮食汇总"""
         user_id = event.get_sender_id()
@@ -2075,6 +2157,7 @@ class FitnessCoachPlugin(Star):
         yield event.plain_result(text)
 
     @filter.command("安排今天训练")
+    @group_command_guard
     async def cmd_set_today_plan(self, event: AstrMessageEvent):
         """用户手动安排今天训练"""
         if not self.custom_plan_enabled:
@@ -2096,6 +2179,7 @@ class FitnessCoachPlugin(Star):
                 yield event.chain_result([card])
 
     @filter.command("安排明天训练")
+    @group_command_guard
     async def cmd_set_tomorrow_plan(self, event: AstrMessageEvent):
         """用户手动安排明天训练"""
         if not self.custom_plan_enabled:
@@ -2115,6 +2199,7 @@ class FitnessCoachPlugin(Star):
                 yield event.chain_result([card])
 
     @filter.command("安排本周训练")
+    @group_command_guard
     async def cmd_set_weekly_plan(self, event: AstrMessageEvent):
         """用户手动安排本周训练"""
         if not self.custom_plan_enabled:
@@ -2147,6 +2232,7 @@ class FitnessCoachPlugin(Star):
         yield event.plain_result("\n".join(lines))
 
     @filter.command("清空本周训练")
+    @group_command_guard
     async def cmd_clear_weekly_plan(self, event: AstrMessageEvent):
         """用户清空本周训练计划"""
         user_id = event.get_sender_id()
@@ -2156,6 +2242,7 @@ class FitnessCoachPlugin(Star):
         yield event.plain_result(f"已清空本周训练计划（{start_date} 至 {end_date}），共删除 {deleted} 条。")
 
     @filter.command("补卡")
+    @group_command_guard
     async def cmd_makeup(self, event: AstrMessageEvent):
         """引导用户补卡"""
         user_id = event.get_sender_id()
@@ -2176,6 +2263,7 @@ class FitnessCoachPlugin(Star):
         )
 
     @filter.command("训练周期")
+    @group_command_guard
     async def cmd_training_cycle(self, event: AstrMessageEvent):
         """查看当前训练周期概览"""
         user_id = event.get_sender_id()
@@ -2277,6 +2365,7 @@ class FitnessCoachPlugin(Star):
             return False
 
     @filter.command("查看档案")
+    @group_command_guard
     async def cmd_view_profile(self, event: AstrMessageEvent):
         """管理员查看指定用户档案（需要@目标用户）"""
         group_id, group_error = self._resolve_admin_group_origin(event)
@@ -2336,6 +2425,7 @@ class FitnessCoachPlugin(Star):
         yield event.plain_result(text)
 
     @filter.command("查看所有档案")
+    @group_command_guard
     async def cmd_view_all_profiles(self, event: AstrMessageEvent):
         """管理员查看本群所有已建档用户概览"""
         group_id, group_error = self._resolve_admin_group_origin(event)

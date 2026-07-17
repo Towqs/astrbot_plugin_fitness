@@ -1,8 +1,15 @@
 {
+  "group_chat_enabled": {
+    "description": "启用群聊功能",
+    "type": "bool",
+    "obvious_hint": true,
+    "hint": "关闭后，本插件不会在任何群聊中响应命令、自然语言、提醒、周报或主动回复；私聊管理员查询仍可使用。",
+    "default": true
+  },
   "enabled_groups": {
     "description": "生效群白名单",
     "type": "string",
-    "hint": "填写允许插件生效的QQ群号，多个群号用英文逗号分隔（如：123456,789012）。留空则所有群生效。",
+    "hint": "仅在“启用群聊功能”开启时生效。填写允许插件生效的QQ群号，多个群号用英文逗号分隔（如：123456,789012）。留空则所有群生效。",
     "default": ""
   },
   "coach_persona": {
